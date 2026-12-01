@@ -100,12 +100,20 @@ class CodeSenderWorker:
 
         if self._page is not None:
             try:
-                if not self._page.is_closed() and "ngsfs-india.lge.com" in (self._page.url or ""):
+                if (
+                    self._browser is not None
+                    and self._browser.is_connected()
+                    and not self._page.is_closed()
+                    and "ngsfs-india.lge.com/nxui" in (self._page.url or "")
+                ):
                     self.state.browser_connected = True
                     self.state.gsfs_tab_found = True
+                    await self.refresh_portal_state()
                     return True
             except Exception:
-                self._page = None
+                pass
+            self._page = None
+            self._active_ncd_requests.clear()
 
         try:
             if self._playwright is None:
@@ -119,13 +127,15 @@ class CodeSenderWorker:
             gsfs_page = None
             for ctx in self._browser.contexts:
                 for p in ctx.pages:
-                    if "ngsfs-india.lge.com/nxui" in (p.url or ""):
+                    if not p.is_closed() and "ngsfs-india.lge.com/nxui" in (p.url or ""):
                         gsfs_page = p
                         break
                 if gsfs_page:
                     break
 
             if not gsfs_page:
+                self._page = None
+                self.state.logged_in = False
                 self.state.gsfs_tab_found = False
                 self.state.current_screen = "TAB_NOT_FOUND"
                 self.state.message = "Chrome connected but GSFS (ngsfs-india.lge.com/nxui) tab not open."
@@ -138,6 +148,9 @@ class CodeSenderWorker:
             return True
 
         except Exception as exc:
+            self._page = None
+            self._active_ncd_requests.clear()
+            self.state.logged_in = False
             self.state.browser_connected = False
             self.state.gsfs_tab_found = False
             self.state.current_screen = "DISCONNECTED"
@@ -214,10 +227,16 @@ class CodeSenderWorker:
         while (loop.time() - start) < timeout_s:
             in_flight = self.state.in_flight_ncd
             since_last = (loop.time() - self._last_rpc_ts) * 1000.0 if self._last_rpc_ts else 9999.0
-            wait_cursor = await self._page.evaluate("""() => {
-                try { if (window.application?.mainframe?.waitcursor?.visible) return true; } catch (e) {}
-                return !!document.querySelector('.nexawaitcursor');
-            }""")
+            try:
+                wait_cursor = await self._page.evaluate("""() => {
+                    try { if (window.application?.mainframe?.waitcursor?.visible) return true; } catch (e) {}
+                    const wc = document.querySelector('.nexawaitcursor');
+                    if (!wc) return false;
+                    const cs = window.getComputedStyle(wc);
+                    return cs.display !== 'none' && cs.visibility !== 'hidden' && wc.offsetParent !== null;
+                }""")
+            except Exception:
+                wait_cursor = False
             if in_flight == 0 and not wait_cursor and since_last >= quiet_ms:
                 return True
             await asyncio.sleep(0.2)
@@ -226,7 +245,7 @@ class CodeSenderWorker:
     async def _dismiss_nexacro_alert(self, timeout_s: float = 4.0) -> str:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            res = await self._eval_json("""() => {
+            res = await self._safe_eval("""() => {
                 const app = window.nexacro?.getApplication?.();
                 const popups = app?.popupframes;
                 if (popups && popups.length > 0) {
@@ -237,7 +256,7 @@ class CodeSenderWorker:
                         form?.txtMessage?.text || form?.divMessage?.text ||
                         pf?._control_element?.handle?.innerText || ''
                     ).trim();
-                    const okBtn = form?.btnOk || form?.btn_ok || form?.btnConfirm || form?.btnYes;
+                    const okBtn = form?.btnOk || form?.btnOK || form?.btn_ok || form?.btnConfirm || form?.btnYes || form?.btnClose;
                     if (okBtn && typeof okBtn.click === 'function') {
                         okBtn.click();
                     } else if (typeof pf.close === 'function') {
@@ -459,16 +478,14 @@ class CodeSenderWorker:
             if (
                 portal.get("screen") == "SERVICE_RESULT_ENTRY"
                 and portal.get("sre_ready")
+                and (not portal.get("active_rna") or portal.get("active_rna") == expected_rna)
                 and self.state.in_flight_ncd == 0
                 and since_last >= 900
             ):
                 return
             await asyncio.sleep(0.3)
 
-        portal = await self.refresh_portal_state()
-        if portal.get("has_sre_tab") and portal.get("sre_ready"):
-            return
-        raise RuntimeError("Timed out waiting for Service Result Entry to load.")
+        raise RuntimeError(f"Timed out waiting for Service Result Entry to load for {expected_rna}.")
 
     # ── Code Sending ──────────────────────────────────────────────────────
 
@@ -510,11 +527,10 @@ class CodeSenderWorker:
         await asyncio.sleep(0.4)
         await self.wait_for_ncd_idle(quiet_ms=550, timeout_s=15.0, min_wait_ms=400)
         alert_msg = await self._dismiss_nexacro_alert(timeout_s=3.5)
-        combined = f"{self._last_dialog_msg or ''} {alert_msg}".strip()
-        if not combined:
+        if not alert_msg and not self._last_dialog_msg:
             raise GSFSBlockedError("No GSFS popup after clicking HP code — already sent or not applicable")
-        if re.search(r"error|fail|cannot|invalid|unable", combined, re.IGNORECASE) and not re.search(r"success", combined, re.IGNORECASE):
-            raise RuntimeError(f"GSFS HP code alert: {combined}")
+        if alert_msg and re.search(r"error|fail|cannot|invalid|unable", alert_msg, re.IGNORECASE) and not re.search(r"success", alert_msg, re.IGNORECASE):
+            raise RuntimeError(f"GSFS HP code alert: {alert_msg}")
 
     async def _send_cancel_code(self) -> str:
         """Tick Cancel checkbox, pick Cancel Reason, trigger Cancellation Code SMS."""
@@ -585,50 +601,27 @@ class CodeSenderWorker:
                 raise GSFSBlockedError(pick.get("error") or "Cancel Reason dropdown blocked")
             raise RuntimeError(pick.get("error") or "Failed to pick Cancel Reason")
 
-        await asyncio.sleep(0.3)
-        await self.wait_for_ncd_idle(quiet_ms=450, timeout_s=12.0)
-
-        cancel_btn = await self._eval_json("""() => {
-            const app = window.nexacro?.getApplication?.() || window.application;
-            let activeForm = app?.getActiveForm?.();
-            if (!activeForm?.divWork) {
-                const mdi = window.application?.mainframe?.mainVframeset?.workVframeset?.mdiFrameset;
-                for (let i = 0; i < 20; i++) {
-                    const k = 'MENU' + String(i).padStart(5, '0');
-                    const fm = mdi?.[k]?.form?.divMain || mdi?.[k]?.form;
-                    if (fm?.divWork?.divServiceReceiptInfo) { activeForm = fm; break; }
-                }
-            }
-            const rec = activeForm?.divWork?.divServiceReceiptInfo;
-            if (!rec) return { ok: false, error: 'divServiceReceiptInfo not found for cancel btn' };
-            const btn = rec.btnCancelCode;
-            if (!btn) return { ok: false, error: 'btnCancelCode not found' };
-            if (btn.enable === false || btn.visible === false) return { ok: false, blocked: true, error: 'btnCancelCode is disabled/hidden' };
-            if (typeof activeForm.divWork_divServiceReceiptInfo_btnCancelCode_onclick === 'function') {
-                activeForm.divWork_divServiceReceiptInfo_btnCancelCode_onclick(btn, {});
-            } else if (typeof btn.click === 'function') {
-                btn.click();
-            } else {
-                return { ok: false, error: 'btnCancelCode has no click handler' };
-            }
-            return { ok: true };
-        }""")
-        if not cancel_btn.get("ok"):
-            if cancel_btn.get("blocked"):
-                raise GSFSBlockedError(cancel_btn.get("error") or "Cancel code button blocked")
-            raise RuntimeError(cancel_btn.get("error") or "Failed to click btnCancelCode")
-
         await asyncio.sleep(0.4)
         await self.wait_for_ncd_idle(quiet_ms=550, timeout_s=15.0, min_wait_ms=400)
         alert_msg = await self._dismiss_nexacro_alert(timeout_s=3.5)
-        combined = f"{self._last_dialog_msg or ''} {alert_msg}".strip()
-        if not combined:
-            raise GSFSBlockedError("No GSFS popup after clicking Cancel code — already sent or not applicable")
-        if re.search(r"error|fail|cannot|invalid|unable", combined, re.IGNORECASE) and not re.search(r"success", combined, re.IGNORECASE):
-            raise RuntimeError(f"GSFS Cancel code alert: {combined}")
+        if not alert_msg and not self._last_dialog_msg:
+            raise GSFSBlockedError("No GSFS popup after selecting Cancel Reason — already sent or not applicable")
+        if alert_msg and re.search(r"error|fail|cannot|invalid|unable", alert_msg, re.IGNORECASE) and not re.search(r"success", alert_msg, re.IGNORECASE):
+            raise RuntimeError(f"GSFS Cancel code alert: {alert_msg}")
         return pick.get("chosen", "")
 
     # ── Main Orchestration ────────────────────────────────────────────────
+
+    async def close(self) -> None:
+        """Cleanly disconnect Playwright CDP on backend shutdown (does not close Chrome)."""
+        self._page = None
+        self._browser = None
+        if self._playwright is not None:
+            try:
+                await self._playwright.stop()
+            except Exception:
+                pass
+            self._playwright = None
 
     async def send_code(self, rna_no: str, request_type: str) -> None:
         """
@@ -637,6 +630,8 @@ class CodeSenderWorker:
         """
         async with self._lock:
             self.state.is_running = True
+            self.state.last_error = None
+            self._active_ncd_requests.clear()
             try:
                 self._log(f"Connecting to GSFS (port 9223)...", step="connecting")
                 ok = await self.ensure_connected()

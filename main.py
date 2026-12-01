@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -50,6 +51,9 @@ async def _process_queue() -> None:
                 await worker.send_code(rna_no, request_type)
                 await db.set_status(row_id, "DONE")
                 logger.info("[Queue] Done %s %s", request_type, rna_no)
+            except asyncio.CancelledError:
+                await db.set_status(row_id, "PENDING", "Interrupted by shutdown")
+                raise
             except GSFSBlockedError as e:
                 await db.set_status(row_id, "BLOCKED", str(e))
                 logger.warning("[Queue] Blocked %s %s — %s", request_type, rna_no, e)
@@ -57,6 +61,8 @@ async def _process_queue() -> None:
                 await db.set_status(row_id, "FAILED", str(e))
                 logger.error("[Queue] Failed %s %s — %s", request_type, rna_no, e)
 
+        except asyncio.CancelledError:
+            break
         except Exception as e:
             logger.error("[Queue] Processor error: %s", e)
             await asyncio.sleep(5)
@@ -68,11 +74,23 @@ async def _process_queue() -> None:
 async def lifespan(app: FastAPI):
     global _queue_task
     await db.init_db()
+    recovered = await db.recover_stale_running()
+    if recovered:
+        logger.warning("[CodeSenderDLC] Recovered %d stale RUNNING row(s) to PENDING", recovered)
     _queue_task = asyncio.create_task(_process_queue())
     logger.info("[CodeSenderDLC] Backend started on port 8001")
     yield
     if _queue_task:
         _queue_task.cancel()
+        try:
+            await _queue_task
+        except asyncio.CancelledError:
+            pass
+    if hasattr(worker, "close"):
+        try:
+            await worker.close()
+        except Exception:
+            pass
 
 
 app = FastAPI(title="Code Sender DLC", version="1.0.0", lifespan=lifespan)
@@ -82,6 +100,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_pna_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.headers.get("access-control-request-private-network"):
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 
 # ── Pydantic Models ───────────────────────────────────────────────────────────
@@ -100,8 +126,8 @@ async def receive_code_request(body: CodeRequestIn):
     rna = body.rna_no.strip().upper()
     req_type = body.request_type.strip().upper()
 
-    if not rna or not rna.startswith("RNA"):
-        raise HTTPException(400, detail=f"Invalid rna_no: {body.rna_no!r}")
+    if not re.fullmatch(r"RNA\d{12}", rna):
+        raise HTTPException(400, detail=f"Invalid rna_no (expected RNA + 12 digits): {body.rna_no!r}")
     if req_type not in ("HAPPINESS", "CANCEL"):
         raise HTTPException(400, detail=f"Invalid request_type: {body.request_type!r}")
 
@@ -120,5 +146,5 @@ async def get_status():
 
 
 @app.get("/api/queue")
-async def get_queue(limit: int = 50):
+async def get_queue(limit: int = Query(50, ge=1, le=500)):
     return await db.list_requests(limit)

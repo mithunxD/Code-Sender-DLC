@@ -25,9 +25,21 @@ CREATE INDEX IF NOT EXISTS idx_cr_rna      ON code_requests(rna_no);
 
 
 async def init_db() -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15.0) as db:
+        await db.execute("PRAGMA journal_mode=WAL")
+        await db.execute("PRAGMA synchronous=NORMAL")
         await db.executescript(CREATE_SQL)
         await db.commit()
+
+
+async def recover_stale_running() -> int:
+    """Reset any rows stuck in RUNNING from a prior crash/restart back to PENDING."""
+    async with aiosqlite.connect(DB_PATH, timeout=15.0) as db:
+        cur = await db.execute(
+            "UPDATE code_requests SET status='PENDING' WHERE status='RUNNING'"
+        )
+        await db.commit()
+        return cur.rowcount or 0
 
 
 async def upsert_request(
@@ -36,16 +48,23 @@ async def upsert_request(
     group_name: Optional[str],
     sender_text: Optional[str],
 ) -> dict:
-    """Insert if not already pending/running; return the row dict and whether it's new."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    """Insert if not already pending/running/recently done; return row dict and whether it's new."""
+    async with aiosqlite.connect(DB_PATH, timeout=15.0) as db:
         db.row_factory = aiosqlite.Row
-        # De-duplicate: same RNA + type already in PENDING or RUNNING → skip
+        await db.execute("BEGIN IMMEDIATE")
+        # De-duplicate: same RNA + type already in PENDING or RUNNING, or DONE within 10 min → skip
         async with db.execute(
-            "SELECT id, status FROM code_requests WHERE rna_no=? AND request_type=? AND status IN ('PENDING','RUNNING')",
+            """
+            SELECT id, status FROM code_requests
+            WHERE rna_no=? AND request_type=?
+              AND (status IN ('PENDING','RUNNING') OR (status='DONE' AND completed_at > unixepoch('now') - 600))
+            ORDER BY id DESC LIMIT 1
+            """,
             (rna_no, request_type),
         ) as cur:
             existing = await cur.fetchone()
         if existing:
+            await db.commit()
             return {"created": False, "id": existing["id"], "status": existing["status"]}
 
         async with db.execute(
@@ -58,17 +77,17 @@ async def upsert_request(
 
 
 async def get_next_pending() -> Optional[dict]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15.0) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT * FROM code_requests WHERE status='PENDING' ORDER BY created_at LIMIT 1"
+            "SELECT * FROM code_requests WHERE status='PENDING' ORDER BY created_at ASC, id ASC LIMIT 1"
         ) as cur:
             row = await cur.fetchone()
         return dict(row) if row else None
 
 
 async def set_status(row_id: int, status: str, error: Optional[str] = None) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15.0) as db:
         if status in ("DONE", "FAILED", "BLOCKED"):
             await db.execute(
                 "UPDATE code_requests SET status=?, error=?, completed_at=unixepoch('now') WHERE id=?",
@@ -83,10 +102,10 @@ async def set_status(row_id: int, status: str, error: Optional[str] = None) -> N
 
 
 async def list_requests(limit: int = 50) -> list[dict]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15.0) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT * FROM code_requests ORDER BY created_at DESC LIMIT ?", (limit,)
+            "SELECT * FROM code_requests ORDER BY created_at DESC, id DESC LIMIT ?", (limit,)
         ) as cur:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]

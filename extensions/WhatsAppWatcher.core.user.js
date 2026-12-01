@@ -25,10 +25,10 @@
   const MAX_SEEN    = 1000;
 
   // ── Regexes ──────────────────────────────────────────────────────────────────
-  const RNA_REGEX_G    = /\b(RNA\d{12})\b/g;
+  const RNA_REGEX_G    = /\b(RNA\d{12})\b/gi;
   const CC_REQUEST_RE  = /\b(cc|c\/c|c\.c|can(?:c|s)(?:e|a)?l+(?:ation)?|cancl|cnsl|cncel|cxl|cancil(?:ation)?|cancalation|kanc[ei]l)\b/i;
   const HC_REQUEST_RE  = /\b(hp|hc|h\.p|h\.c|h\s*code|happy|happi|hapy|happee|happie|happiness|hapiness|happynes|happines|hip|hap|hpy|close\s*code|closing\s*code|work\s*done\s*code)\b/i;
-  const CODE_ANY_KW_RE = /\b(hp|hc|h\.p|h\.c|h\s*code|happy|happi|hapy|happee|happie|happiness|hapiness|happynes|happines|hip|hap|hpy|cc|c\/c|c\.c|can(?:c|s)(?:e|a)?l+(?:ation)?|cancl|cnsl|cncel|cxl|cancil(?:ation)?|cancalation|kanc[ei]l)\b/i;
+  const CODE_ANY_KW_RE = /\b(hp|hc|h\.p|h\.c|h\s*code|happy|happi|hapy|happee|happie|happiness|hapiness|happynes|happines|hip|hap|hpy|close\s*code|closing\s*code|work\s*done\s*code|cc|c\/c|c\.c|can(?:c|s)(?:e|a)?l+(?:ation)?|cancl|cnsl|cncel|cxl|cancil(?:ation)?|cancalation|kanc[ei]l)\b/i;
 
   // ── All HC/CC-eligible groups (alphabetical) ─────────────────────────────────
   const CODE_WATCH_GROUPS = [
@@ -70,7 +70,14 @@
   let lastDetectMsg   = '';
   let visitedAt       = {};
 
-  let seenCodes = new Set(JSON.parse(storageGet(SEEN_KEY, '[]')));
+  let seenCodes = (() => {
+    try {
+      const parsed = JSON.parse(storageGet(SEEN_KEY, '[]'));
+      return new Set(Array.isArray(parsed) ? parsed : []);
+    } catch (e) {
+      return new Set();
+    }
+  })();
   function trimSeen() {
     if (seenCodes.size > MAX_SEEN) {
       const arr = Array.from(seenCodes);
@@ -147,24 +154,39 @@
     );
   }
 
-  // ── Open a group by name (scroll sidebar to find it) ─────────────────────────
+  // ── Open a group by name (reset to top & scroll sidebar to find it) ──────────
   async function openGroupByName(targetName) {
     const normTarget = norm(targetName);
     const pane = getSidebarPane();
     if (!pane) return false;
 
-    for (let pass = 0; pass < 4; pass++) {
-      for (const item of getSidebarItems(pane)) {
+    pane.scrollTop = 0;
+    await waitMs(150);
+
+    for (let pass = 0; pass < 10; pass++) {
+      const items = getSidebarItems(pane);
+      // Prefer exact match first to avoid short contact names colliding with allocation groups
+      for (const item of items) {
         const n = norm(getItemName(item));
-        if (!n) continue;
-        if (n === normTarget || n.includes(normTarget) || normTarget.includes(n)) {
+        if (n && n === normTarget) {
           item.click();
           return true;
         }
       }
-      if (pass < 3) {
-        pane.scrollTop += 400;
-        await waitMs(300);
+      if (normTarget.length >= 8) {
+        for (const item of items) {
+          const n = norm(getItemName(item));
+          if (n && n.length >= 8 && (n.includes(normTarget) || normTarget.includes(n))) {
+            item.click();
+            return true;
+          }
+        }
+      }
+      if (pass < 9) {
+        const prevTop = pane.scrollTop;
+        pane.scrollTop += 500;
+        await waitMs(250);
+        if (pane.scrollTop === prevTop) break;
       }
     }
     return false;
@@ -174,6 +196,7 @@
   function getUnreadGroupsInSidebar() {
     const pane = getSidebarPane();
     if (!pane) return [];
+    const seen = new Set();
     const result = [];
     for (const item of getSidebarItems(pane)) {
       if (!itemHasUnread(item)) continue;
@@ -181,9 +204,12 @@
       if (!n) continue;
       const matched = CODE_WATCH_GROUPS.find(g => {
         const gn = norm(g);
-        return gn === n || n.includes(gn) || gn.includes(n);
+        return gn === n || (n.length >= 8 && (n.includes(gn) || gn.includes(n)));
       });
-      if (matched) result.push(matched);
+      if (matched && !seen.has(matched)) {
+        seen.add(matched);
+        result.push(matched);
+      }
     }
     return result;
   }
@@ -243,11 +269,19 @@
     let currentLines = [];
 
     for (const row of rows) {
-      const text = (row.innerText || row.textContent || '').trim();
+      // Strip quoted-reply blocks so old quoted RNAs/keywords never re-trigger
+      let text = '';
+      if (row.querySelector('[data-testid="quoted-message"]')) {
+        const clone = row.cloneNode(true);
+        clone.querySelectorAll('[data-testid="quoted-message"]').forEach(q => q.remove());
+        text = (clone.innerText || clone.textContent || '').trim();
+      } else {
+        text = (row.innerText || row.textContent || '').trim();
+      }
       const rnaMatches = Array.from(text.matchAll(RNA_REGEX_G));
       if (rnaMatches.length > 0) {
         if (currentRna) partitions.push({ rna: currentRna, lines: currentLines });
-        currentRna = rnaMatches[rnaMatches.length - 1][1];
+        currentRna = rnaMatches[rnaMatches.length - 1][1].toUpperCase();
         currentLines = [text];
       } else if (currentRna) {
         currentLines.push(text);
@@ -320,52 +354,66 @@
     if (isBusy) return;
     isBusy = true;
 
-    // Wait for WhatsApp Web to be ready
-    while (!getSidebarPane()) await waitMs(1500);
+    try {
+      // Wait for WhatsApp Web to be ready
+      while (!getSidebarPane() && rotationActive) await waitMs(1500);
 
-    while (rotationActive) {
-      rotationQueue = buildInitialQueue();
-      slotIndex = 0;
+      while (rotationActive) {
+        rotationQueue = buildInitialQueue();
+        slotIndex = 0;
 
-      while (rotationQueue.length > 0 && rotationActive) {
-        // Promote unread groups within remaining queue before each slot
-        promotePendingUnread(rotationQueue);
+        while (rotationQueue.length > 0 && rotationActive) {
+          // Promote unread groups within remaining queue before each slot
+          promotePendingUnread(rotationQueue);
 
-        const group = rotationQueue.shift();
-        currentGroup    = group;
-        currentSlotStart = Date.now();
-        slotIndex++;
+          const group = rotationQueue.shift();
+          currentGroup    = group;
+          currentSlotStart = Date.now();
+          slotIndex++;
 
-        const normG = norm(group);
-        visitedAt[normG] = Date.now();
+          const normG = norm(group);
+          const displayName = group.length > 30 ? group.slice(0, 30) + '…' : group;
+          updateHUD(`🔍 ${displayName}`, 'info');
+          updateProgress();
 
-        const displayName = group.length > 30 ? group.slice(0, 30) + '…' : group;
-        updateHUD(`🔍 ${displayName}`, 'info');
-        updateProgress();
+          const opened = await openGroupByName(group);
+          if (!opened) {
+            updateHUD(`⚠️ Not found: ${displayName}`, 'warning');
+            await waitMs(800);
+            continue;
+          }
 
-        const opened = await openGroupByName(group);
-        if (!opened) {
-          updateHUD(`⚠️ Not found: ${displayName}`, 'warning');
-          await waitMs(800);
-          continue;
+          await waitMs(LOAD_MS);
+          if (!rotationActive) break;
+
+          // Verify #main actually switched to the target group before scanning
+          let chatName = getChatName() || '';
+          if (norm(chatName) !== normG && !norm(chatName).includes(normG) && !normG.includes(norm(chatName))) {
+            await waitMs(1000);
+            chatName = getChatName() || '';
+          }
+          if (norm(chatName) === normG || norm(chatName).includes(normG) || normG.includes(norm(chatName))) {
+            visitedAt[normG] = Date.now();
+            await scanCurrentChat(chatName);
+          } else {
+            updateHUD(`⚠️ Chat switch mismatch (${chatName || 'unknown'})`, 'warning');
+          }
+
+          // Stay for the rest of the slot
+          const elapsed = Date.now() - currentSlotStart;
+          const remaining = SLOT_MS - elapsed;
+          if (remaining > 50 && rotationActive) await waitMs(remaining);
         }
-
-        await waitMs(LOAD_MS);
-
-        const chatName = getChatName() || group;
-        await scanCurrentChat(chatName);
-
-        // Stay for the rest of the slot
-        const elapsed = Date.now() - currentSlotStart;
-        const remaining = SLOT_MS - elapsed;
-        if (remaining > 50) await waitMs(remaining);
       }
+    } catch (err) {
+      console.error('[GSFS Core Watcher] Rotation loop error:', err);
+      updateHUD(`❌ Loop error: ${err?.message || err}`, 'danger');
+    } finally {
+      isBusy        = false;
+      currentGroup  = null;
+      updateHUD('⏸ Rotation paused', 'warning');
+      updateProgress();
     }
-
-    isBusy        = false;
-    currentGroup  = null;
-    updateHUD('⏸ Rotation paused', 'warning');
-    updateProgress();
   }
 
   // ── HUD ───────────────────────────────────────────────────────────────────────
